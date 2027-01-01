@@ -1,107 +1,111 @@
-# Build a Sports Data API Backend with Python and FastAPI
+*Disclosure: I work on Sportmicro. This article was drafted with AI assistance.*
 
-Sports API demos are often easy to fake and hard to maintain.
+I built this starter because sports data integrations tend to look simple right up until they need to be maintained.
 
-You can fetch one response, print a few fields, and the prototype looks fine. But real sports integrations are messier: responses are partial, status changes over time, and the same endpoint can be useful for different consumers depending on how you model the boundary.
+At first glance, a “fetch and return JSON” backend seems straightforward. But once you start dealing with sports fixtures, live scores, standings, player data, and multiple consumers of the same API, the shape of the code matters more than the first working request. I wanted a small Python backend that treated the Sportmicro integration as a boundary, not as a pile of route-level HTTP calls.
 
-In this article, I’ll walk through a small FastAPI starter that integrates with the Sportmicro API using Python, FastAPI, httpx, and Pydantic. The goal is not to build a giant product. The goal is to build a clean integration layer that is easy to extend and easy to test.
+This repository does that with FastAPI, `httpx`, and typed models, while keeping the provider-specific logic isolated. If you want to follow along with the source, [View the repository](https://github.com/mihailove123/sportmicro-sports-api-python-starter). For the upstream API itself, I also leaned on [Sportmicro](https://sportmicro.com) as the data provider and integration target.
 
-Repository: https://github.com/<publisher>/sportmicro-sports-api-python-starter
-Sportmicro: https://sportmicro.com/
-Docs: https://docs.sportmicro.com/
+## What I set out to build
 
-## What this starter focuses on
+The project goal is simple: give Python developers a clean, typed backend starter for integrating the Sportmicro sports API.
 
-This project is a backend starter for developers who want a typed Python service around Sportmicro sports data.
+I kept the scope intentionally focused on a handful of documented sports endpoints:
 
-Implemented examples include:
-
-- sports data
+- sports
 - fixtures
 - live scores
 - standings
 - players
 - player statistics
 
-The repository uses Sportmicro football endpoints from the supplied documentation and keeps the provider-specific logic isolated in one client module.
+That choice matters. Sports backends are easy to overbuild, especially when the upstream provider exposes more than you immediately need. Instead of trying to model the entire universe of sports data, I aimed for a useful starter that shows the integration pattern clearly and leaves room to expand.
 
-That separation is the part worth copying.
+The result is a FastAPI app with a small public surface and a separate Sportmicro client module that owns the external HTTP calls. That separation is the main idea I’d want another developer to reuse.
 
-## Why a dedicated client matters
+## Architecture: keep the API layer thin
 
-A common mistake is to call an external API directly from route handlers.
+The repository is organized around a simple boundary:
 
-That works until you need one of these changes:
+- `app/main.py` exposes FastAPI routes and global error handling
+- `app/config.py` loads settings from environment variables
+- `app/sportmicro/client.py` performs Sportmicro requests
+- `app/sportmicro/models.py` defines typed response models
+- `app/sportmicro/exceptions.py` centralizes custom errors
 
-- retry behavior
-- request headers
-- error translation
-- response validation
-- alternate base URLs
-- tests that do not hit the network
+The request flow is intentionally direct:
 
-Instead, the starter keeps the integration boundary inside a dedicated client:
+1. A FastAPI route receives the request.
+2. The route asks for a shared Sportmicro client.
+3. The client performs the `httpx` request.
+4. The response is normalized into typed models.
+5. Errors are translated into a consistent API response.
 
-```text
-FastAPI route -> Sportmicro client -> httpx -> Sportmicro API
+That architecture keeps the route handlers readable. For example, `/fixtures` does not build request URLs itself. It just accepts an optional `league_id`, passes it through, and returns the client result.
+
+This is the kind of structure I like in a starter project because it gives you one place to change transport behavior later. If the upstream API changes headers, base URL, timeouts, or response shapes, there is a clear module responsible for that work.
+
+## How Sportmicro integration is wired
+
+The Sportmicro integration lives in one file: `app/sportmicro/client.py`.
+
+At the top of that module, the project maps application concepts to upstream endpoints:
+
+```python
+SPORTMICRO_ENDPOINTS = {
+    "sports": "/leagues",
+    "fixtures": "/matches",
+    "live_scores": "/matches-live",
+    "standings": "/standings",
+    "players": "/players",
+    "player_statistics": "/players-statistics",
+}
 ```
 
-That gives you one place to manage transport concerns and one place to normalize external data.
+That mapping is a nice example of keeping the app vocabulary separate from the provider vocabulary. The public API can talk in terms of sports, fixtures, and standings, while the client knows the exact paths Sportmicro expects.
 
-## Environment-based configuration
+The client also handles a few important integration concerns:
 
-The project reads the API key from `SPORTMICRO_API_KEY`.
+- it requires `SPORTMICRO_API_KEY`
+- it allows a configurable base URL
+- it supports a configurable timeout
+- it normalizes request failures into `SportmicroAPIError`
+- it converts response payloads into typed collection objects
 
-That sounds basic, but it is an important production habit.
+The constructor enforces configuration early:
 
-Hardcoding credentials makes local development inconvenient and deployment risky. Environment variables keep the secret out of source control and make the app easier to deploy in different environments.
+```python
+if not getattr(settings, "sportmicro_api_key", ""):
+    raise SportmicroConfigurationError("SPORTMICRO_API_KEY is required")
+```
 
-The starter also exposes optional configuration for the base URL and timeout:
+That is a good design choice because misconfiguration should fail fast. It is much better to stop at startup or client creation than to discover a missing API key only after a route receives traffic.
+
+I also like that the client can accept an injected HTTP client. That makes the integration easier to test because the code can be exercised without reaching out to the live service.
+
+## Implementation flow, from settings to routes
+
+The implementation is small, but there is a useful sequence to it.
+
+### 1) Settings are loaded once
+
+`app/config.py` defines a `Settings` class and a cached `get_settings()` function. The supported configuration values are:
 
 - `SPORTMICRO_API_KEY`
 - `SPORTMICRO_BASE_URL`
 - `SPORTMICRO_TIMEOUT_SECONDS`
 
-For local setup, copy `.env.example` to `.env` and fill in your values.
+The repository uses environment-based configuration, which is exactly what I would want in a backend that talks to an external API. The API key stays out of source control, and the base URL and timeout can be adjusted without code changes.
 
-## Typed models at the boundary
+### 2) FastAPI creates and reuses the client
 
-Sports APIs tend to return rich JSON structures, but your application usually only needs part of that data.
+In `app/main.py`, startup stores settings on app state, and a dependency helper creates a `SportmicroClient` the first time it is needed.
 
-The starter uses typed models so the rest of the app can work with a predictable shape.
+The important part is that the app does not create a new client for every request. It keeps one instance on `app.state`, which is a practical way to reuse the integration boundary across requests while keeping the code simple.
 
-That helps with:
+### 3) Routes stay intentionally thin
 
-- code completion
-- validation
-- safer refactors
-- clearer test data
-
-The specific model in this starter is intentionally lightweight. It accepts common fields like `id`, `name`, `title`, `status_type`, `match_id`, and similar identifiers that show up across the documented Sportmicro football endpoints.
-
-The important lesson is not the exact fields. It is that the integration boundary should be validated instead of being passed through as raw JSON.
-
-## Error handling should be explicit
-
-If Sportmicro returns a non-2xx response, the app should not pretend the request succeeded.
-
-The starter translates upstream failures into a custom application exception so the API layer can respond consistently.
-
-That means the caller gets a useful failure state rather than a stack trace or a silent empty response.
-
-In a production application, the next step would be to separate:
-
-- upstream HTTP errors
-- invalid JSON
-- schema mismatches
-- timeouts
-- configuration errors
-
-Keeping those cases distinct makes debugging much easier.
-
-## A minimal FastAPI surface
-
-This starter exposes a handful of routes:
+The route layer is small by design. Each endpoint just delegates to the client:
 
 - `/sports`
 - `/fixtures`
@@ -110,64 +114,115 @@ This starter exposes a handful of routes:
 - `/players`
 - `/player-statistics`
 
-Each route is just a thin layer over the client.
+The routes also expose a few query parameters, such as `league_id`, `match_id`, `team_id`, and `player_id`, which are passed into the client as filters. That keeps the public API expressive without forcing each route to know how the provider implements filtering.
 
-That is deliberate. The route should describe the API surface for your app, while the client handles the integration mechanics.
+### 4) Responses are normalized into typed models
 
-FastAPI also gives you automatic Swagger docs, which is helpful when you want to inspect the response models and try the endpoints locally.
+The models in `app/sportmicro/models.py` are deliberately broad. `SportmicroItem` includes common fields like `id`, `name`, `title`, `status_type`, `league_id`, `match_id`, `player_id`, and `statistics`. `SportmicroCollectionResponse` wraps a list of items plus a count.
 
-## Testing without live credentials
+That is a sensible starting point because many sports endpoints share overlapping identifiers, but not every endpoint returns the same shape. A broad item model lets the app accept the documented payloads while still giving downstream code a typed structure to work with.
 
-A useful starter should be testable offline.
+### 5) Failures become app-level errors
 
-This repository uses standard-library `unittest` tests and mocks the Sportmicro transport boundary. The tests cover:
+The client catches upstream exceptions and maps them to `SportmicroAPIError`. Then `app/main.py` registers an exception handler that returns a JSON response with a 502 status code and the upstream status code when available.
 
-- successful parsing of a list response
-- API error translation
-- missing API key handling
+That gives the API a consistent failure shape. The route doesn’t need custom `try/except` blocks for every endpoint, and callers don’t have to guess what happened when Sportmicro fails.
 
-That approach keeps tests deterministic and avoids depending on live Sportmicro availability.
+## Concise project tree
 
-If you later add more endpoints, keep the same rule: mock external requests at the boundary.
+Here is the part of the repository that mattered most to me while reading the code:
+
+```text
+app/
+  main.py
+  config.py
+  sportmicro/
+    client.py
+    exceptions.py
+    models.py
+tests/
+README.md
+requirements.txt
+.env.example
+```
+
+That tree is small, but it tells you a lot. The app code is separated from the tests, the Sportmicro integration is isolated in its own package, and the configuration story is visible right away from the `.env.example` file.
+
+## Challenges and trade-offs
+
+I did not see evidence of a dramatic implementation setback, so I’d frame this section as the design constraints I had to balance rather than as a rescue story.
+
+The main trade-offs in this repository are pretty clear:
+
+- **Broad models vs. highly specific schemas.**  
+  The models are intentionally flexible so the starter can cover multiple Sportmicro resources. The trade-off is less strict per-endpoint typing, but that keeps the starter practical across different sports data shapes.
+
+- **Thin routes vs. richer domain logic.**  
+  The app layer stays minimal on purpose. That makes the service easier to understand, but it also means any future business rules will need a dedicated place to live.
+
+- **Offline-friendly tests vs. live integration confidence.**  
+  The tests are designed to run without hitting Sportmicro directly. That is ideal for deterministic development, but production confidence still depends on keeping the provider contract in sync.
+
+- **Single-client reuse vs. per-request instantiation.**  
+  Reusing the client through app state is simple and efficient enough for a starter, but it also means lifecycle management needs to stay clean, which is why shutdown closes the client when needed.
+
+These are good constraints for a starter. They keep the codebase easy to follow without pretending it is already a fully generalized sports platform.
+
+## Local setup and how I’d use it
+
+The repository includes enough evidence to support local setup details.
+
+The README shows a standard Python workflow:
+
+```bash
+python3 -m venv .venv
+source .venv/bin/activate
+pip install -r requirements.txt
+cp .env.example .env
+uvicorn app.main:app --reload
+```
+
+It also documents the test command:
+
+```bash
+python3 -m unittest discover -s tests
+```
+
+And there is a syntax validation step:
+
+```bash
+python3 -m compileall -q .
+```
+
+The configuration story is straightforward. `SPORTMICRO_API_KEY` is required, while `SPORTMICRO_BASE_URL` and `SPORTMICRO_TIMEOUT_SECONDS` are optional. The default base URL in the code is `https://football.sportmicro.com`, which matches the football-backed endpoints used in this starter.
+
+Once the app is running, FastAPI exposes interactive docs at `/docs`. That is useful here because the routes are simple, but the response content still depends on the Sportmicro payloads.
 
 ## What I would improve next
 
-If this were growing into a real application, the next improvements would likely be:
+A starter is most useful when it makes future improvements obvious. Based on the current code, here are the next things I would consider:
 
-1. **More specific response models.** The current models are intentionally broad.
-2. **Caching.** Different sports resources often need different freshness rules.
-3. **Retries with backoff.** Useful for transient network failures.
-4. **Pagination helpers.** Many Sportmicro endpoints support offset and limit.
-5. **Resource-specific endpoints.** A real app may want separate modules for matches, standings, players, and odds.
+1. **More specific response models.**  
+   The current models are broad enough to support several endpoint types. A production app would likely want more endpoint-specific schemas.
 
-Those improvements should follow actual product needs, not just add complexity.
+2. **Caching.**  
+   Sports data often has different freshness requirements depending on the resource. Fixtures and standings are not always treated the same way as live scores.
 
-## Why this pattern works well for Sportmicro
+3. **Retries and backoff.**  
+   The client currently translates errors, but it does not add retry policy. That would be a sensible enhancement for transient upstream failures.
 
-Sportmicro provides many documented sports endpoints, and that breadth makes it easy to overreach.
+4. **Pagination support.**  
+   The code already passes query parameters through in a simple way, but a fuller integration could expose pagination helpers where the upstream API supports them.
 
-The better move is to start small:
+5. **Resource-specific modules.**  
+   If the application grows, splitting matches, standings, players, and live scores into their own modules would keep the surface area easy to manage.
 
-- choose the endpoints you actually need
-- keep the API key server-side
-- normalize responses once
-- expose only the app-level routes you want to support
+I would treat those as deliberate next steps rather than missing pieces. The starter already proves the integration pattern; the next phase is just about specialization.
 
-That pattern keeps your backend easy to reason about and easier to extend later.
+## Takeaway
 
-## Try it locally
+The main thing I take from this project is that a good sports API backend is less about code volume and more about boundary design.
 
-1. Create a virtual environment
-2. Install dependencies from `requirements.txt`
-3. Copy `.env.example` to `.env`
-4. Set `SPORTMICRO_API_KEY`
-5. Start the app with Uvicorn
-6. Open `/docs` and try the routes
+This starter keeps configuration, HTTP transport, validation, and route handling separated in a way that is easy to reason about. It uses FastAPI for the web layer, `httpx` for async requests, and typed models to give the rest of the application a predictable shape. Most importantly, it treats Sportmicro as an integration boundary rather than a detail scattered through the codebase.
 
-## Closing thought
-
-The most useful part of a sports API starter is not the number of endpoints. It is whether the integration boundary is clear.
-
-If the app cleanly separates configuration, transport, validation, and API responses, you can add new Sportmicro endpoints without turning the codebase into a pile of one-off requests.
-
-That is the real value of building a Sports API Python starter with FastAPI and Sportmicro.
+If I were extending it, I would keep that same approach: add only the endpoints I actually need, keep the provider logic in one place, and let the API surface stay small until the product forces it to grow.
